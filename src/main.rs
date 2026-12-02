@@ -2,16 +2,18 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, ScrollArea, Vec2};
 use lopdf::{dictionary, Document, Object, ObjectId};
-use std::collections::{BTreeSet, HashSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 580.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_inner_size([880.0, 600.0])
+            .with_min_inner_size([660.0, 440.0])
             .with_title("PDF Splitter — Нарезка PDF на части"),
         ..Default::default()
     };
@@ -43,16 +45,35 @@ enum ExportEvent {
     Finished(Result<Vec<PathBuf>, String>),
 }
 
-#[derive(Default)]
 struct PdfSplitterApp {
     input_path: Option<PathBuf>,
     cached_doc: Option<Document>,
     page_count: usize,
     /// Номера страниц (от 2 до page_count), с которых начинается новый файл.
     split_starts: BTreeSet<usize>,
-    status_message: Option<(String, bool)>, // (текст, is_error)
+    /// Шаг нарезки (каждые N страниц).
+    chunk_size_input: String,
+    /// Удалять ли неиспользуемые объекты (медленнее, но меньше размер файлов).
+    prune_unused_objects: bool,
+    status_message: Option<(String, bool)>,
     last_created_files: Vec<PathBuf>,
     export_rx: Option<Receiver<ExportEvent>>,
+}
+
+impl Default for PdfSplitterApp {
+    fn default() -> Self {
+        Self {
+            input_path: None,
+            cached_doc: None,
+            page_count: 0,
+            split_starts: BTreeSet::new(),
+            chunk_size_input: "15".to_string(),
+            prune_unused_objects: false,
+            status_message: None,
+            last_created_files: Vec::new(),
+            export_rx: None,
+        }
+    }
 }
 
 impl PdfSplitterApp {
@@ -78,7 +99,7 @@ impl PdfSplitterApp {
                     self.cached_doc = Some(doc);
                     self.status_message = Some((
                         format!(
-                            "Загружено страниц: {}. Выберите страницы начала новых частей.",
+                            "Загружено страниц: {}. Задайте шаг (например, 15) или отметьте страницы.",
                             count
                         ),
                         false,
@@ -91,6 +112,44 @@ impl PdfSplitterApp {
                 self.status_message = Some((format!("Ошибка чтения PDF: {}", err), true));
             }
         }
+    }
+
+    fn apply_fixed_step(&mut self) {
+        if self.page_count <= 1 {
+            return;
+        }
+        let Ok(step) = self.chunk_size_input.trim().parse::<usize>() else {
+            self.status_message = Some((
+                "Введите корректное целое число страниц (например, 15).".to_string(),
+                true,
+            ));
+            return;
+        };
+        if step == 0 {
+            self.status_message = Some((
+                "Число страниц в части должно быть больше 0.".to_string(),
+                true,
+            ));
+            return;
+        }
+
+        self.split_starts.clear();
+        self.last_created_files.clear();
+
+        let mut next_start = 1 + step;
+        while next_start <= self.page_count {
+            self.split_starts.insert(next_start);
+            next_start = next_start.saturating_add(step);
+        }
+
+        let parts_count = self.compute_ranges().len();
+        self.status_message = Some((
+            format!(
+                "Размечено каждые {} стр. — получится частей: {}.",
+                step, parts_count
+            ),
+            false,
+        ));
     }
 
     /// Возвращает диапазоны страниц (1-based, включительно) для каждого итогового файла.
@@ -119,14 +178,15 @@ impl PdfSplitterApp {
         if self.is_exporting() {
             return;
         }
-        let (Some(input_path), Some(source_doc)) = (self.input_path.clone(), self.cached_doc.clone())
+        let (Some(input_path), Some(source_doc)) =
+            (self.input_path.clone(), self.cached_doc.clone())
         else {
             return;
         };
         let ranges = self.compute_ranges();
         if ranges.len() < 2 {
             self.status_message = Some((
-                "Выберите хотя бы одну страницу (начиная со 2-й), чтобы разбить файл.".to_string(),
+                "Задайте разбиение (например, каждые 15 стр.) или отметьте страницы.".to_string(),
                 true,
             ));
             return;
@@ -144,6 +204,7 @@ impl PdfSplitterApp {
             .and_then(|s| s.to_str())
             .unwrap_or("document")
             .to_string();
+        let prune = self.prune_unused_objects;
 
         let (tx, rx) = mpsc::channel();
         self.export_rx = Some(rx);
@@ -153,9 +214,7 @@ impl PdfSplitterApp {
             .name("pdf-export".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res = export_ranges_from_doc(&source_doc, &out_dir, &stem, &ranges, |msg| {
-                    let _ = tx.send(ExportEvent::Progress(msg));
-                });
+                let res = export_ranges_parallel(&source_doc, &out_dir, &stem, &ranges, prune, &tx);
                 let _ = tx.send(ExportEvent::Finished(res));
             })
             .ok();
@@ -203,10 +262,8 @@ impl PdfSplitterApp {
 impl eframe::App for PdfSplitterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_export_events(ctx);
-
         let busy = self.is_exporting();
 
-        // Поддержка drag-and-drop PDF прямо в окно приложения
         if !busy {
             ctx.input(|i| {
                 if !i.raw.dropped_files.is_empty() {
@@ -245,10 +302,26 @@ impl eframe::App for PdfSplitterApp {
                     }
                 }
 
-                if !busy
-                    && !self.split_starts.is_empty()
-                    && ui.button("✖ Сбросить разрезы").clicked()
-                {
+                if self.page_count > 1 {
+                    ui.separator();
+                    ui.label("Каждые:");
+                    let input_resp = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut self.chunk_size_input).desired_width(48.0),
+                    );
+                    ui.label("стр.");
+
+                    let apply_clicked = ui
+                        .add_enabled(!busy, egui::Button::new("Применить шаг"))
+                        .clicked();
+                    if apply_clicked
+                        || (input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        self.apply_fixed_step();
+                    }
+                }
+
+                if !busy && !self.split_starts.is_empty() && ui.button("✖ Сбросить").clicked() {
                     self.split_starts.clear();
                     self.last_created_files.clear();
                 }
@@ -301,12 +374,20 @@ impl eframe::App for PdfSplitterApp {
                     {
                         self.start_export();
                     }
+
+                    ui.add_enabled(
+                        !busy,
+                        egui::Checkbox::new(&mut self.prune_unused_objects, "Чистить объекты"),
+                    )
+                    .on_hover_text(
+                        "Уменьшает размер файлов, но заметно замедляет обработку больших PDF",
+                    );
                 });
             });
             ui.add_space(6.0);
         });
 
-        // Основной контент: слева страницы, справа итоговые файлы
+        // Основной контент
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.page_count == 0 {
                 ui.centered_and_justified(|ui| {
@@ -317,7 +398,7 @@ impl eframe::App for PdfSplitterApp {
                                 .strong(),
                         );
                         ui.add_space(6.0);
-                        ui.label("Отмечайте страницы, с которых должен начинаться новый документ.");
+                        ui.label("Укажите шаг страниц (например, 15) или отметьте страницы вручную.");
                     });
                 });
                 return;
@@ -333,7 +414,7 @@ impl eframe::App for PdfSplitterApp {
             }
 
             ui.columns(2, |columns| {
-                // Левая колонка: список страниц (ленивый рендер видимых строк)
+                // Левая колонка: список страниц
                 columns[0].group(|ui| {
                     ui.heading("Страницы документа");
                     ui.label(
@@ -365,7 +446,10 @@ impl eframe::App for PdfSplitterApp {
                                         format!("Стр. {}", p)
                                     };
                                     let mut is_cut = was_cut;
-                                    let resp = ui.add_enabled(!busy, egui::Checkbox::new(&mut is_cut, label));
+                                    let resp = ui.add_enabled(
+                                        !busy,
+                                        egui::Checkbox::new(&mut is_cut, label),
+                                    );
                                     if resp.changed() {
                                         if is_cut {
                                             self.split_starts.insert(p);
@@ -432,34 +516,52 @@ impl eframe::App for PdfSplitterApp {
     }
 }
 
-fn export_ranges_from_doc<F>(
+fn export_ranges_parallel(
     source_doc: &Document,
     out_dir: &PathBuf,
     stem: &str,
     ranges: &[(usize, usize)],
-    mut on_progress: F,
-) -> Result<Vec<PathBuf>, String>
-where
-    F: FnMut(String),
-{
-    let pages_map = source_doc.get_pages(); // BTreeMap<u32, ObjectId>
-    let mut created = Vec::with_capacity(ranges.len());
+    prune_unused_objects: bool,
+    tx: &Sender<ExportEvent>,
+) -> Result<Vec<PathBuf>, String> {
+    let pages_map = source_doc.get_pages();
     let total = ranges.len();
+    let completed = AtomicUsize::new(0);
 
-    for (idx, &(start_p, end_p)) in ranges.iter().enumerate() {
-        on_progress(format!(
-            "Сохранение части {}/{} (стр. {}–{})...",
-            idx + 1,
-            total,
-            start_p,
-            end_p
-        ));
+    let _ = tx.send(ExportEvent::Progress(format!(
+        "Параллельное сохранение 0/{}...",
+        total
+    )));
 
-        let out_name = format!("{stem}_part_{:02}_p{start_p}-{end_p}.pdf", idx + 1);
-        let out_path = out_dir.join(out_name);
+    let results: Vec<Result<PathBuf, String>> = ranges
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &(start_p, end_p))| {
+            let out_name = format!("{stem}_part_{:02}_p{start_p}-{end_p}.pdf", idx + 1);
+            let out_path = out_dir.join(out_name);
 
-        extract_range_from_cloned_doc(source_doc, &pages_map, &out_path, start_p, end_p)?;
-        created.push(out_path);
+            extract_range_from_cloned_doc(
+                source_doc,
+                &pages_map,
+                &out_path,
+                start_p,
+                end_p,
+                prune_unused_objects,
+            )?;
+
+            let done_now = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = tx.send(ExportEvent::Progress(format!(
+                "Сохранено частей: {}/{}...",
+                done_now, total
+            )));
+
+            Ok(out_path)
+        })
+        .collect();
+
+    let mut created = Vec::with_capacity(total);
+    for res in results {
+        created.push(res?);
     }
 
     Ok(created)
@@ -467,12 +569,14 @@ where
 
 fn extract_range_from_cloned_doc(
     source_doc: &Document,
-    pages_map: &std::collections::BTreeMap<u32, ObjectId>,
+    pages_map: &BTreeMap<u32, ObjectId>,
     output_path: &PathBuf,
     start_page: usize,
     end_page: usize,
+    prune_unused_objects: bool,
 ) -> Result<(), String> {
-    let mut target_page_ids: Vec<ObjectId> = Vec::new();
+    let mut target_page_ids: Vec<ObjectId> =
+        Vec::with_capacity(end_page.saturating_sub(start_page) + 1);
     for p in start_page..=end_page {
         if let Some(&obj_id) = pages_map.get(&(p as u32)) {
             target_page_ids.push(obj_id);
@@ -511,7 +615,9 @@ fn extract_range_from_cloned_doc(
         pages_dict.set("Count", Object::Integer(target_page_ids.len() as i64));
     }
 
-    doc.prune_objects();
+    if prune_unused_objects {
+        doc.prune_objects();
+    }
 
     if doc.get_object(pages_root_id).is_err() {
         let new_pages_id = doc.add_object(dictionary! {
