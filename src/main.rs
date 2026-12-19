@@ -12,8 +12,8 @@ use std::thread;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([880.0, 600.0])
-            .with_min_inner_size([660.0, 440.0])
+            .with_inner_size([980.0, 620.0])
+            .with_min_inner_size([720.0, 440.0])
             .with_title("PDF Splitter — Нарезка PDF на части"),
         ..Default::default()
     };
@@ -51,6 +51,9 @@ struct PdfSplitterApp {
     page_count: usize,
     /// Номера страниц (от 2 до page_count), с которых начинается новый файл.
     split_starts: BTreeSet<usize>,
+    /// Пользовательские диапазоны страниц (например: "30-40, 50-100").
+    ranges_input: String,
+    custom_ranges: Option<Vec<(usize, usize)>>,
     /// Шаг нарезки (каждые N страниц).
     chunk_size_input: String,
     /// Удалять ли неиспользуемые объекты (медленнее, но меньше размер файлов).
@@ -67,6 +70,8 @@ impl Default for PdfSplitterApp {
             cached_doc: None,
             page_count: 0,
             split_starts: BTreeSet::new(),
+            ranges_input: String::new(),
+            custom_ranges: None,
             chunk_size_input: "15".to_string(),
             prune_unused_objects: false,
             status_message: None,
@@ -74,6 +79,55 @@ impl Default for PdfSplitterApp {
             export_rx: None,
         }
     }
+}
+
+fn parse_page_ranges(input: &str, max_page: usize) -> Result<Vec<(usize, usize)>, String> {
+    if max_page == 0 {
+        return Err("Сначала откройте PDF-файл.".to_string());
+    }
+
+    let mut ranges = Vec::new();
+    for raw_part in input.split([',', ';']) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+
+        let (start, end) = if let Some((a, b)) = part.split_once("..").or_else(|| part.split_once('-')) {
+            let a = a.trim().trim_start_matches('.');
+            let b = b.trim().trim_start_matches('.');
+            let start: usize = a
+                .parse()
+                .map_err(|_| format!("Некорректный диапазон: \"{part}\""))?;
+            let end: usize = b
+                .parse()
+                .map_err(|_| format!("Некорректный диапазон: \"{part}\""))?;
+            if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            }
+        } else {
+            let p: usize = part
+                .parse()
+                .map_err(|_| format!("Некорректный номер страницы: \"{part}\""))?;
+            (p, p)
+        };
+
+        if start == 0 || end > max_page {
+            return Err(format!(
+                "Диапазон {start}-{end} выходит за пределы документа (1..={max_page})."
+            ));
+        }
+
+        ranges.push((start, end));
+    }
+
+    if ranges.is_empty() {
+        return Err("Введите хотя бы один диапазон, например: 30-40, 50-100".to_string());
+    }
+
+    Ok(ranges)
 }
 
 impl PdfSplitterApp {
@@ -91,6 +145,7 @@ impl PdfSplitterApp {
                 self.input_path = Some(path);
                 self.page_count = count;
                 self.split_starts.clear();
+                self.custom_ranges = None;
                 self.last_created_files.clear();
                 if count == 0 {
                     self.cached_doc = None;
@@ -99,7 +154,7 @@ impl PdfSplitterApp {
                     self.cached_doc = Some(doc);
                     self.status_message = Some((
                         format!(
-                            "Загружено страниц: {}. Задайте шаг (например, 15) или отметьте страницы.",
+                            "Загружено страниц: {}. Введите диапазоны (30-40, 50-100) или шаг.",
                             count
                         ),
                         false,
@@ -109,7 +164,26 @@ impl PdfSplitterApp {
             Err(err) => {
                 self.cached_doc = None;
                 self.page_count = 0;
+                self.custom_ranges = None;
                 self.status_message = Some((format!("Ошибка чтения PDF: {}", err), true));
+            }
+        }
+    }
+
+    fn apply_custom_ranges(&mut self) {
+        match parse_page_ranges(&self.ranges_input, self.page_count) {
+            Ok(ranges) => {
+                self.split_starts.clear();
+                self.last_created_files.clear();
+                let count = ranges.len();
+                self.custom_ranges = Some(ranges);
+                self.status_message = Some((
+                    format!("Применено диапазонов: {count} (каждый сохранится отдельным PDF)."),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((err, true));
             }
         }
     }
@@ -133,6 +207,7 @@ impl PdfSplitterApp {
             return;
         }
 
+        self.custom_ranges = None;
         self.split_starts.clear();
         self.last_created_files.clear();
 
@@ -154,6 +229,9 @@ impl PdfSplitterApp {
 
     /// Возвращает диапазоны страниц (1-based, включительно) для каждого итогового файла.
     fn compute_ranges(&self) -> Vec<(usize, usize)> {
+        if let Some(ref ranges) = self.custom_ranges {
+            return ranges.clone();
+        }
         if self.page_count == 0 {
             return Vec::new();
         }
@@ -184,9 +262,11 @@ impl PdfSplitterApp {
             return;
         };
         let ranges = self.compute_ranges();
-        if ranges.len() < 2 {
+        let min_parts = if self.custom_ranges.is_some() { 1 } else { 2 };
+        if ranges.len() < min_parts {
             self.status_message = Some((
-                "Задайте разбиение (например, каждые 15 стр.) или отметьте страницы.".to_string(),
+                "Введите диапазоны (например, 30-40, 50-100), задайте шаг или отметьте страницы."
+                    .to_string(),
                 true,
             ));
             return;
@@ -302,12 +382,32 @@ impl eframe::App for PdfSplitterApp {
                     }
                 }
 
+                if self.page_count > 0 {
+                    ui.separator();
+                    ui.label("Диапазоны:");
+                    let ranges_resp = ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut self.ranges_input)
+                            .hint_text("30-40, 50-100")
+                            .desired_width(145.0),
+                    );
+                    let apply_ranges = ui
+                        .add_enabled(!busy, egui::Button::new("Взять диапазоны"))
+                        .clicked();
+                    if apply_ranges
+                        || (ranges_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        self.apply_custom_ranges();
+                    }
+                }
+
                 if self.page_count > 1 {
                     ui.separator();
                     ui.label("Каждые:");
                     let input_resp = ui.add_enabled(
                         !busy,
-                        egui::TextEdit::singleline(&mut self.chunk_size_input).desired_width(48.0),
+                        egui::TextEdit::singleline(&mut self.chunk_size_input).desired_width(44.0),
                     );
                     ui.label("стр.");
 
@@ -321,8 +421,12 @@ impl eframe::App for PdfSplitterApp {
                     }
                 }
 
-                if !busy && !self.split_starts.is_empty() && ui.button("✖ Сбросить").clicked() {
+                if !busy
+                    && (!self.split_starts.is_empty() || self.custom_ranges.is_some())
+                    && ui.button("✖ Сбросить").clicked()
+                {
                     self.split_starts.clear();
+                    self.custom_ranges = None;
                     self.last_created_files.clear();
                 }
 
@@ -359,11 +463,12 @@ impl eframe::App for PdfSplitterApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ranges = self.compute_ranges();
-                    let can_split = !busy && ranges.len() >= 2;
+                    let min_parts = if self.custom_ranges.is_some() { 1 } else { 2 };
+                    let can_split = !busy && ranges.len() >= min_parts;
                     let btn_text = if busy {
                         "⏳ Обработка...".to_string()
-                    } else if ranges.len() >= 2 {
-                        format!("✂ Разбить на {} PDF", ranges.len())
+                    } else if can_split {
+                        format!("✂ Сохранить {} PDF", ranges.len())
                     } else {
                         "✂ Разбить PDF".to_string()
                     };
@@ -398,7 +503,9 @@ impl eframe::App for PdfSplitterApp {
                                 .strong(),
                         );
                         ui.add_space(6.0);
-                        ui.label("Укажите шаг страниц (например, 15) или отметьте страницы вручную.");
+                        ui.label(
+                            "Введите диапазоны (30-40, 50-100), шаг страниц или отметьте страницы вручную.",
+                        );
                     });
                 });
                 return;
@@ -439,7 +546,8 @@ impl eframe::App for PdfSplitterApp {
                                         ui.label("Стр. 1 (всегда начало 1-го файла)");
                                     });
                                 } else {
-                                    let was_cut = self.split_starts.contains(&p);
+                                    let was_cut = self.custom_ranges.is_none()
+                                        && self.split_starts.contains(&p);
                                     let label = if was_cut {
                                         format!("Стр. {}  —  ✂ новый файл отсюда", p)
                                     } else {
@@ -451,6 +559,7 @@ impl eframe::App for PdfSplitterApp {
                                         egui::Checkbox::new(&mut is_cut, label),
                                     );
                                     if resp.changed() {
+                                        self.custom_ranges = None;
                                         if is_cut {
                                             self.split_starts.insert(p);
                                         } else {
